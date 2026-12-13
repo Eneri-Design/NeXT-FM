@@ -1342,6 +1342,7 @@ window.NX_DEFAULT_PROPOSALS = [
 
 (function () {
   const STORE_KEY = "nxfm-sales-hub-v1";
+  const shareMode = location.hash.startsWith("#share=");
 
   function loadState() {
     try {
@@ -1386,6 +1387,7 @@ window.NX_DEFAULT_PROPOSALS = [
   }
 
   function saveState(skipCloud) {
+    if (shareMode) return; // never overwrite the owner's data when a client link is opened
     try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) {}
     lastSavedAt = new Date();
     if (!skipCloud && window.NX_SUPABASE?.isConfigured(state.supabase)) {
@@ -1403,7 +1405,7 @@ window.NX_DEFAULT_PROPOSALS = [
     saveState();
   }, 5000);
 
-  if (window.NX_SUPABASE?.isConfigured(state.supabase)) {
+  if (!shareMode && window.NX_SUPABASE?.isConfigured(state.supabase)) {
     window.NX_SUPABASE.pullAll(state.supabase, state).then(res => {
       if (res?.ok) {
         syncStatus = "Synced";
@@ -1426,6 +1428,11 @@ window.NX_DEFAULT_PROPOSALS = [
       window.NX_SUPABASE.pushAudit(state.supabase, entry);
     }
     saveState();
+  }
+
+  function canSelfApprove() {
+    const u = currentUser();
+    return !!u && (u.role === "management" || u.role === "admin");
   }
 
   function currentUser() {
@@ -1579,7 +1586,7 @@ window.NX_DEFAULT_PROPOSALS = [
 
     return {
       rateCardName: rc.name,
-      rateCardStatus: rc.status,
+      rateCardStatus: proposal.status === "approved" ? "approved" : rc.status,
       rateCardEffective: rc.effectiveDate,
       production: rc.production,
       vatRate: rc.vatRate,
@@ -1695,7 +1702,7 @@ window.NX_DEFAULT_PROPOSALS = [
       ${sec.rateCard !== false ? `
       <section class="cred-page">
         <span class="cred-tag">Commercial Opportunities</span>
-        <h2 class="cred-h2">On-Air Rate Card (Excl. VAT) ${rc.status !== "approved" ? '<span class="pill pending">Draft Reference</span>' : ""}</h2>
+        <h2 class="cred-h2">On-Air Rate Card (Excl. VAT) ${rc.status !== "approved" && proposal.status !== "approved" ? '<span class="pill pending">Draft</span>' : ""}</h2>
         <table class="quote-table">
           <thead><tr><th>Weekday Time Slot</th><th class="num">30" Generic</th><th class="num">30" Live Read</th><th class="num">Interview</th></tr></thead>
           <tbody>
@@ -1753,7 +1760,6 @@ window.NX_DEFAULT_PROPOSALS = [
         </div>
       </div>
 
-      ${calc.rateCardStatus !== "approved" ? `<div style="padding:10px 14px;background:#fef3c7;border:1px solid #f59e0b;border-radius:8px;font-size:12px;margin-bottom:14px;color:#78350f"><strong>Draft Rate Card Notice:</strong> Calculations use reference rates (${esc(calc.rateCardName)}) pending Management activation.</div>` : ""}
 
       <div class="cred-grid-2" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:16px;font-size:12.5px">
         <div>
@@ -1829,20 +1835,76 @@ window.NX_DEFAULT_PROPOSALS = [
     </div>`;
   };
 
-  // Create Share Token Payload (works with zero backend via URL hash OR share.html?s=...)
-  function getShareUrl(proposal, docType) {
+  // ---- Client share links (no sign-in) ----
+  // The link opens this same hub file in a read-only "client view" (#share=...), so no extra page is needed.
+  const b64u = bytes => {
+    let str = "";
+    for (let i = 0; i < bytes.length; i += 8192) str += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
+  const unb64u = t => {
+    t = t.replace(/-/g, "+").replace(/_/g, "/");
+    while (t.length % 4) t += "=";
+    return Uint8Array.from(atob(t), c => c.charCodeAt(0));
+  };
+  async function packShare(obj) {
+    let bytes = new TextEncoder().encode(JSON.stringify(obj)), tag = "p";
+    if (typeof CompressionStream !== "undefined") {
+      const cs = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+      bytes = new Uint8Array(await new Response(cs).arrayBuffer());
+      tag = "z";
+    }
+    return tag + "." + b64u(bytes);
+  }
+  async function unpackShare(token) {
+    let bytes = unb64u(token.slice(2));
+    if (token[0] === "z") {
+      const ds = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      bytes = new Uint8Array(await new Response(ds).arrayBuffer());
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+
+  async function getShareUrl(proposal, docType) {
     const calc = calculateProposal(proposal);
+    const p = JSON.parse(JSON.stringify(proposal));
+    delete p.reviewNote; // internal feedback is never shared with clients
+    const isCreds = docType === "credentials";
+    const selected = (p.credentials?.selectedShows || []).map(id => state.shows.find(s => s.id === id)).filter(Boolean);
     const payload = {
-      docType,
-      proposal,
-      calc,
-      shows: state.shows,
-      credsDefaults: state.credsDefaults,
-      rateCard: state.rateCards.find(r => r.id === proposal.rateCardId) || state.rateCards[0]
+      docType, proposal: p, calc,
+      shows: isCreds ? (selected.length ? selected : state.shows.slice(0, 4)) : [],
+      credsDefaults: isCreds ? state.credsDefaults : undefined,
+      rateCard: isCreds ? (state.rateCards.find(r => r.id === proposal.rateCardId) || state.rateCards[0]) : undefined
     };
-    const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
-    const base = location.href.replace(/[^/]*$/, "") + "share.html";
-    return `${base}#${encoded}`;
+    const base = location.href.split("#")[0].split("?")[0];
+    return base + "#share=" + await packShare(payload);
+  }
+
+  async function openSharedDocument() {
+    const root = document.getElementById("hub-root");
+    document.documentElement.dataset.theme = "light";
+    root.innerHTML = '<div style="padding:70px 20px;text-align:center;color:#12153e">Loading document…</div>';
+    try {
+      const data = await unpackShare(location.hash.slice(7));
+      state = Object.assign({}, state, {
+        shows: data.shows || [],
+        rateCards: data.rateCard ? [data.rateCard] : state.rateCards,
+        credsDefaults: data.credsDefaults || state.credsDefaults,
+        currentUserId: null
+      });
+      const isQuote = data.docType === "quotation";
+      const body = isQuote ? window.renderQuotationDocument(data.proposal, data.calc) : window.renderCredentialsDocument(data.proposal);
+      document.title = (isQuote ? "Quotation" : "Credentials") + " — " + (data.proposal.title || "NeXT FM 93.8");
+      root.innerHTML = `<div style="max-width:1000px;margin:0 auto;padding:18px 16px 40px">
+        <div class="no-print" style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap">
+          <img src="assets/logo-next-fm-orange.png" alt="NeXT FM 93.8" style="height:34px">
+          <button class="btn sm" id="share-print-btn">Download PDF</button>
+        </div>${body}</div>`;
+      document.getElementById("share-print-btn").onclick = () => window.print();
+    } catch (e) {
+      root.innerHTML = '<div style="padding:70px 20px;text-align:center;color:#12153e"><h2>This link could not be opened</h2><p style="margin-top:8px">It may be incomplete or damaged. Please ask your NeXT FM contact to send it again.</p></div>';
+    }
   }
 
   // Render Shell & Views
@@ -1860,7 +1922,7 @@ window.NX_DEFAULT_PROPOSALS = [
     } catch (e) { return null; }
   }
 
-  addEventListener("hashchange", () => { if (location.hash.startsWith("#invite=")) render(); });
+  addEventListener("hashchange", () => { if (location.hash.startsWith("#share=")) location.reload(); else if (location.hash.startsWith("#invite=")) render(); });
 
   function render() {
     applyTheme();
@@ -2211,7 +2273,7 @@ window.NX_DEFAULT_PROPOSALS = [
           <button class="btn ghost sm" id="save-draft-btn">Save Draft</button>
           <button class="btn ghost sm" id="dup-prop-btn">Duplicate</button>
           ${p.status === "draft" ? `<button class="btn red sm" id="del-prop-btn">Delete Draft</button>` : ""}
-          <button class="btn sm" id="submit-prop-btn" ${p.status === "pending" ? "disabled" : ""}>Submit for Approval</button>
+          <button class="btn sm" id="submit-prop-btn" ${(p.status === "pending" || (canSelfApprove() && p.status === "approved")) ? "disabled" : ""}>${canSelfApprove() ? "Approve &amp; Issue" : "Submit for Approval"}</button>
         </div>
       </div>
 
@@ -2243,10 +2305,18 @@ window.NX_DEFAULT_PROPOSALS = [
       render();
     };
     document.getElementById("submit-prop-btn").onclick = () => {
-      p.status = "pending";
       p.updatedAt = new Date().toISOString();
-      logAudit(`Submitted "${p.title}" for Management approval`);
-      toast("Submitted for Management approval");
+      if (canSelfApprove()) {
+        // Management / Admin may approve their own proposals (any discount level); recorded in the audit log
+        p.status = "approved";
+        const maxD = Math.max(0, ...Object.values(p.quote?.schedule || {}).map(e => Number(e.discountPct) || 0));
+        logAudit(`Approved and issued "${p.title}" (own proposal, max discount ${maxD}%)`);
+        toast("Proposal approved and issued");
+      } else {
+        p.status = "pending";
+        logAudit(`Submitted "${p.title}" for Management approval`);
+        toast("Submitted for Management approval");
+      }
       render();
     };
     main.querySelectorAll("[data-ptab]").forEach(b => b.onclick = () => { proposalTab = b.dataset.ptab; render(); });
@@ -2364,8 +2434,8 @@ window.NX_DEFAULT_PROPOSALS = [
       document.getElementById("creds-preview-wrap").innerHTML = window.renderCredentialsDocument(p);
     });
     document.getElementById("print-creds-btn").onclick = () => window.print();
-    document.getElementById("share-creds-btn").onclick = () => {
-      const url = getShareUrl(p, "credentials");
+    document.getElementById("share-creds-btn").onclick = async () => {
+      const url = await getShareUrl(p, "credentials");
       navigator.clipboard?.writeText(url).catch(() => {});
       prompt("Client Share Link (No Sign-In Required):", url);
     };
@@ -2560,8 +2630,8 @@ window.NX_DEFAULT_PROPOSALS = [
       toast("Excel workbook downloaded");
     };
     document.getElementById("dl-quote-pdf-btn").onclick = () => window.print();
-    document.getElementById("share-quote-btn").onclick = () => {
-      const url = getShareUrl(p, "quotation");
+    document.getElementById("share-quote-btn").onclick = async () => {
+      const url = await getShareUrl(p, "quotation");
       navigator.clipboard?.writeText(url).catch(() => {});
       prompt("Client Quotation Share Link (No Sign-In Required):", url);
     };
@@ -3016,8 +3086,8 @@ window.NX_DEFAULT_PROPOSALS = [
     }).catch(() => { /* offline or opened from disk: built-in list stays */ });
   }
 
-  render();
-  syncShowsFromWebsite();
+  if (shareMode) { openSharedDocument(); }
+  else { render(); syncShowsFromWebsite(); }
 })();
 </script>
 
