@@ -1430,11 +1430,6 @@ window.NX_DEFAULT_PROPOSALS = [
     saveState();
   }
 
-  function canSelfApprove() {
-    const u = currentUser();
-    return !!u && (u.role === "management" || u.role === "admin");
-  }
-
   function currentUser() {
     return state.users.find(u => u.id === state.currentUserId) || null;
   }
@@ -2273,7 +2268,7 @@ window.NX_DEFAULT_PROPOSALS = [
           <button class="btn ghost sm" id="save-draft-btn">Save Draft</button>
           <button class="btn ghost sm" id="dup-prop-btn">Duplicate</button>
           ${p.status === "draft" ? `<button class="btn red sm" id="del-prop-btn">Delete Draft</button>` : ""}
-          <button class="btn sm" id="submit-prop-btn" ${(p.status === "pending" || (canSelfApprove() && p.status === "approved")) ? "disabled" : ""}>${canSelfApprove() ? "Approve &amp; Issue" : "Submit for Approval"}</button>
+          <button class="btn sm" id="submit-prop-btn" ${p.status === "pending" ? "disabled" : ""}>Submit for Approval</button>
         </div>
       </div>
 
@@ -2305,18 +2300,10 @@ window.NX_DEFAULT_PROPOSALS = [
       render();
     };
     document.getElementById("submit-prop-btn").onclick = () => {
+      p.status = "pending";
       p.updatedAt = new Date().toISOString();
-      if (canSelfApprove()) {
-        // Management / Admin may approve their own proposals (any discount level); recorded in the audit log
-        p.status = "approved";
-        const maxD = Math.max(0, ...Object.values(p.quote?.schedule || {}).map(e => Number(e.discountPct) || 0));
-        logAudit(`Approved and issued "${p.title}" (own proposal, max discount ${maxD}%)`);
-        toast("Proposal approved and issued");
-      } else {
-        p.status = "pending";
-        logAudit(`Submitted "${p.title}" for Management approval`);
-        toast("Submitted for Management approval");
-      }
+      logAudit(`Submitted "${p.title}" for Management approval`);
+      toast("Submitted for Management approval");
       render();
     };
     main.querySelectorAll("[data-ptab]").forEach(b => b.onclick = () => { proposalTab = b.dataset.ptab; render(); });
